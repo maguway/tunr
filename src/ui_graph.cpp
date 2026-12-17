@@ -9,6 +9,10 @@
 
 static const float kPi = 3.14159265f;
 
+// [FIX] фиксированная шкала мощности (dB)
+static const float kPowerDbMin = 70.0f;
+static const float kPowerDbMax = 130.0f;
+
 struct TrailPoint {
     float x;
     float y;
@@ -24,11 +28,10 @@ struct TrailSettings {
 static std::deque<TrailPoint> trailHistoryCartesian;
 static std::deque<TrailPoint> trailHistoryPolar;
 
-static TrailSettings g_trailCart; // мы будем заполнять их из state
+static TrailSettings g_trailCart;
 static TrailSettings g_trailPolar;
 
-static float g_noise_floor_db = 100.0f;
-static float g_dynamic_range_db = 40.0f;
+static float g_noise_floor_db = 100.0f; // только для текста "Noise: ..." (не влияет на радиус)
 static const float kNoiseReleaseSeconds = 16.67f;
 static const size_t kMaxTrailPoints = 30000;
 
@@ -92,10 +95,53 @@ static void DrawTrail(ImDrawList *draw_list, std::deque<TrailPoint> &history,
         if (lifeRatio > 0.0f) {
             const float thickness = 0.5f + (maxThickness - 0.5f) * lifeRatio;
             const float alpha = 200.0f * lifeRatio;
-            const ImU32 color = IM_COL32(cr, cg, cb, (int)alpha);
+            const ImU32 color = IM_COL32(cr, cg, cb, (int) alpha);
             draw_list->AddLine(ImVec2(offset.x + a.x * scale.x, offset.y + a.y * scale.y),
                                ImVec2(offset.x + b.x * scale.x, offset.y + b.y * scale.y),
                                color, thickness);
+        }
+    }
+}
+
+// [FIX] Подписи полярной шкалы: углы (deg) или мощность (dB), в зависимости от режима.
+static void DrawPolarScale(ImDrawList *dl, ImVec2 center, float radius, int mode) {
+    const bool isPower = (mode == 2);
+    const float maxVal = isPower ? kPowerDbMax : 360.0f;
+    const float minVal = isPower ? kPowerDbMin : 0.0f;
+
+    // Кольца (4 деления по радиусу) с подписями по горизонтальной оси
+    for (int i = 1; i <= 4; ++i) {
+        const float r = radius * (i / 4.0f);
+        dl->AddCircle(center, r, IM_COL32(60, 60, 60, 255), 0, 1.0f);
+
+        const float val = minVal + (maxVal - minVal) * (i / 4.0f);
+        char buf[32];
+        if (isPower) snprintf(buf, sizeof(buf), "%.0f dB", val);
+        else snprintf(buf, sizeof(buf), "%.0f°", val);
+
+        const ImVec2 ts = ImGui::CalcTextSize(buf);
+        dl->AddText(ImVec2(center.x + r + 3.0f, center.y - ts.y * 0.5f),
+                    IM_COL32(150, 150, 150, 255), buf);
+    }
+
+    if (!isPower) {
+        // Угловые подписи по окружности (каждые 45°)
+        const char *labels[8] = {"0°", "45°", "90°", "135°", "180°", "225°", "270°", "315°"};
+        for (int i = 0; i < 8; ++i) {
+            const float a = (i * 45.0f) * (kPi / 180.0f) - kPi * 0.5f;
+            const ImVec2 edge = ImVec2(center.x + radius * cosf(a), center.y + radius * sinf(a));
+            dl->AddLine(center, edge, IM_COL32(60, 60, 60, 255), 1.0f);
+            const ImVec2 ts = ImGui::CalcTextSize(labels[i]);
+            const ImVec2 tp = ImVec2(center.x + (radius + 15.0f) * cosf(a) - ts.x * 0.5f,
+                                     center.y + (radius + 15.0f) * sinf(a) - ts.y * 0.5f);
+            dl->AddText(tp, IM_COL32(150, 150, 150, 255), labels[i]);
+        }
+    } else {
+        // Для мощности — 4 оси без угловых подписей
+        for (int i = 0; i < 4; ++i) {
+            const float a = (i * 90.0f) * (kPi / 180.0f) - kPi * 0.5f;
+            const ImVec2 edge = ImVec2(center.x + radius * cosf(a), center.y + radius * sinf(a));
+            dl->AddLine(center, edge, IM_COL32(60, 60, 60, 255), 1.0f);
         }
     }
 }
@@ -123,6 +169,7 @@ void DrawGraphTab(AppState &state) {
     angle2 = fmodf(angle2, 360.0f);
     if (angle2 < 0) angle2 += 360.0f;
 
+    // [FIX] noise floor обновляется как раньше, но используется ТОЛЬКО для текста.
     if (power < g_noise_floor_db) {
         g_noise_floor_db = power;
     } else {
@@ -131,12 +178,14 @@ void DrawGraphTab(AppState &state) {
         g_noise_floor_db += (power - g_noise_floor_db) * k;
     }
 
+    // [FIX] радиус для режима Power — по фиксированной шкале dB
     float radius_val_power = 0.0f;
-    float diff_db = power - g_noise_floor_db;
-    float normalized = diff_db / g_dynamic_range_db;
-    if (normalized < 0.0f) normalized = 0.0f;
-    if (normalized > 1.0f) normalized = 1.0f;
-    radius_val_power = normalized * 360.0f;
+    {
+        float n = (power - kPowerDbMin) / (kPowerDbMax - kPowerDbMin);
+        if (n < 0.0f) n = 0.0f;
+        if (n > 1.0f) n = 1.0f;
+        radius_val_power = n * 360.0f;
+    }
 
     ImGui::SetWindowFontScale(1.5f);
     ImGui::TextColored(ImVec4(0.4f, 0.8f, 0.4f, 1.0f), "X (Dev 1): %.2f", angle1);
@@ -150,7 +199,6 @@ void DrawGraphTab(AppState &state) {
     ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Power: %.1f (Noise: %.1f)", power, g_noise_floor_db);
     ImGui::SetWindowFontScale(1.0f);
 
-    // --- ИСПОЛЬЗУЕМ state ДЛЯ СОХРАНЕНИЯ НАСТРОЕК ---
     ImGui::SetNextItemWidth(200.0f);
     ImGui::SliderFloat("Trail duration (sec)", &state.trailDuration, 0.0f, 600.0f, "%.1f");
 
@@ -172,7 +220,6 @@ void DrawGraphTab(AppState &state) {
     ImGui::SameLine();
     ImGui::RadioButton("Power", &state.radiusMode, 2);
 
-    // Очищаем полярный шлейф при смене режима
     static int lastRadiusMode = state.radiusMode;
     if (state.radiusMode != lastRadiusMode) {
         trailHistoryPolar.clear();
@@ -182,7 +229,6 @@ void DrawGraphTab(AppState &state) {
 
     ImGui::Separator();
 
-    // Заполняем структуры для отрисовки из state
     g_trailCart.duration = state.trailDuration;
     g_trailCart.infinite = state.infiniteTrail;
     g_trailPolar.duration = state.trailDuration;
@@ -196,7 +242,7 @@ void DrawGraphTab(AppState &state) {
     float size = (halfWidth < availHeight ? halfWidth : availHeight) - 40.0f;
     size = std::max(size, 50.0f);
 
-    // ЛЕВЫЙ ГРАФИК
+    // ЛЕВЫЙ ГРАФИК (декартов)
     ImVec2 origin = ImVec2(p.x + 50.0f, p.y + size + 20.0f);
     ImVec2 topRight = ImVec2(origin.x + size, origin.y - size);
     draw_list->AddRectFilled(topRight, origin, IM_COL32(25, 25, 25, 255));
@@ -238,30 +284,22 @@ void DrawGraphTab(AppState &state) {
               ImVec2(size, -size));
     draw_list->AddCircleFilled(intersect, 4.0f, IM_COL32(255, 50, 50, 255));
 
-    // ПРАВЫЙ ГРАФИК
+    // [FIX] подпись единиц над полярным графиком
+    const char *unitLabel = (state.radiusMode == 2)
+                                ? "Power (dB)"
+                                : (state.radiusMode == 1)
+                                      ? "|Angle1 - Angle2| (deg)"
+                                      : "Angle 2 (deg)";
+    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "%s", unitLabel);
+
+    // ПРАВЫЙ ГРАФИК (полярный)
     ImVec2 polarCenter = ImVec2(p.x + halfWidth + 20.0f + size * 0.5f, p.y + size * 0.5f + 20.0f);
     float radius = size * 0.5f - 10.0f;
     draw_list->AddCircleFilled(polarCenter, radius, IM_COL32(25, 25, 25, 255));
     draw_list->AddCircle(polarCenter, radius, IM_COL32(100, 100, 100, 255), 0, 2.0f);
 
-    for (int i = 1; i <= 3; ++i) {
-        float r = radius * (i / 4.0f);
-        draw_list->AddCircle(polarCenter, r, IM_COL32(60, 60, 60, 255), 0, 1.0f);
-    }
-
-    const char *labels[4] = {"0", "90", "180", "270"};
-    for (int i = 0; i < 8; ++i) {
-        float a = (i * 45.0f) * (kPi / 180.0f) - kPi * 0.5f;
-        ImVec2 edge = ImVec2(polarCenter.x + radius * cosf(a), polarCenter.y + radius * sinf(a));
-        draw_list->AddLine(polarCenter, edge, IM_COL32(60, 60, 60, 255), 1.0f);
-        if (i % 2 == 0) {
-            int labelIdx = i / 2;
-            ImVec2 textSize = ImGui::CalcTextSize(labels[labelIdx]);
-            ImVec2 textPos = ImVec2(polarCenter.x + (radius + 15.0f) * cosf(a) - textSize.x * 0.5f,
-                                    polarCenter.y + (radius + 15.0f) * sinf(a) - textSize.y * 0.5f);
-            draw_list->AddText(textPos, IM_COL32(150, 150, 150, 255), labels[labelIdx]);
-        }
-    }
+    // [FIX] новая шкала с подписями вместо старой сетки/labels[4]
+    DrawPolarScale(draw_list, polarCenter, radius, state.radiusMode);
 
     float radius_value = 0.0f;
     if (state.radiusMode == 0) {
